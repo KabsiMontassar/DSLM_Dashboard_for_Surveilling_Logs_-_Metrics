@@ -1,26 +1,26 @@
 groups:
-  - name: example
+  - name: sample-app
     rules:
-    - alert: HighRequestLatency
-      expr: http_request_duration_seconds{quantile="0.5"} > 0.5
-      for: 10m
-      labels:
-        severity: warning
-      annotations:
-        summary: High request latency
+      - alert: HighRequestLatency
+        expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m]))) > 0.5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: 1 request in 20 takes more than half a second
 
-    - alert: HighErrorRate
-      expr: rate(http_requests_total{status=~"5.."}[5m]) / rate(http_requests_total[5m]) > 0.1
-      for: 5m
-      labels:
-        severity: critical
-      annotations:
-        summary: High error rate detected
+      - alert: HighErrorRate
+        expr: sum(rate(http_requests_total{status_code=~"5.."}[5m])) / sum(rate(http_requests_total[5m])) > 0.1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: More than 1 request in 10 fails
 
-    - alert: InstanceDown
-      expr: up == 0
-      for: 5m
-      labels:
-        severity: critical
-      annotations:
-        summary: Instance {{ $labels.instance }} down
+      - alert: InstanceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} does not answer"

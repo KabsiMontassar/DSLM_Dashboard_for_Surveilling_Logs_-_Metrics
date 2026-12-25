@@ -1,28 +1,13 @@
-global:
-  smtp_smarthost: '${ALERTMANAGER_SMTP_SMARTHOST}'
-  smtp_from: '${ALERTMANAGER_SMTP_FROM}'
-  smtp_auth_username: '${ALERTMANAGER_SMTP_USERNAME}'
-  smtp_auth_password: '${ALERTMANAGER_SMTP_PASSWORD}'
-
 route:
-  group_by: ['alertname']
+  receiver: sample-app
+  group_by: [alertname]
   group_wait: 10s
-  group_interval: 10s
+  group_interval: 1m
   repeat_interval: 1h
-  receiver: 'default-receiver'
-  routes:
-    - match:
-        severity: 'critical'
-      receiver: 'default-receiver'
 
+# The sample app writes each alert to the logs, so that it shows on the dashboard.
+# To be told somewhere else, add a receiver here: https://prometheus.io/docs/alerting/latest/configuration/
 receivers:
-- name: 'default-receiver'
-  webhook_configs:
-  - url: '${ALERTMANAGER_WEBHOOK_URL}'
-
-inhibit_rules:
-  - source_match:
-      severity: 'critical'
-    target_match:
-      severity: 'warning'
-    equal: ['alertname', 'dev', 'instance']
+  - name: sample-app
+    webhook_configs:
+      - url: http://sample-app:3001/alerts
