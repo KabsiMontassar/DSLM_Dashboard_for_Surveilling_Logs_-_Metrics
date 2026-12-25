@@ -1,40 +1,17 @@
 #!/bin/bash
-
-# Professional DSLM Demo Data Generator
-# Creates realistic microservices traces for demonstration
-
-echo "🚀 Starting Professional DSLM Demo Data Generation"
-echo "================================================="
-
-# Generate 50 professional traces with realistic patterns
-echo "📊 Generating 50 professional microservice traces..."
-
-for i in {1..50}; do
-    ./send_test_trace.sh
-    
-    # Add some realistic delays between requests
-    sleep_time=$(echo "scale=2; $RANDOM / 32767 * 0.5" | bc -l 2>/dev/null || echo "0.1")
-    sleep $sleep_time
-    
-    # Progress indicator
-    if [ $((i % 10)) -eq 0 ]; then
-        echo "📈 Generated $i traces..."
-    fi
+# Sends real requests to the sample app for a while (180 seconds by default): ./generate_demo_data.sh 60
+# About 1 request in 6 fails, enough to set off the HighErrorRate alert.
+set -euo pipefail
+cd "$(dirname "$0")"
+if [ -f .env ]; then set -a; . ./.env; set +a; fi
+URL="http://localhost:${SAMPLE_APP_PORT:-3001}"
+for _ in $(seq 30); do curl -sf "$URL/api/health" >/dev/null && break; sleep 1; done # It may still be starting
+curl -sf "$URL/api/health" >/dev/null || { echo "❌ $URL does not answer. Start it first: docker compose up -d --build"; exit 1; }
+END=$((SECONDS + ${1:-180})); N=0
+while ((SECONDS < END)); do
+  for path in / /api/work / /api/work / /api/error; do
+    curl -s -o /dev/null "$URL$path" && N=$((N + 1))
+    sleep 0.1
+  done
 done
-
-echo ""
-echo "✅ Demo data generation complete!"
-echo "📊 Generated 50 professional traces across multiple services"
-echo ""
-echo "🔍 View in Grafana:"
-echo "   → http://localhost:3000"
-echo "   → Explore → Tempo → Search: {}"
-echo ""
-echo "🎯 Try these professional queries:"
-echo "   → {service.name=\"user-authentication\"}"
-echo "   → {service.name=\"payment-gateway\"}"
-echo "   → {http.status_code=500}"
-echo "   → {cloud.region=\"us-east-1\"}"
-echo "   → {team=\"platform-engineering\"}"
-echo ""
-echo "⏱️  Wait 30-60 seconds for traces to be fully indexed"
+echo "✅ $N requests sent. Look at them on http://localhost:${GRAFANA_PORT:-3000}"

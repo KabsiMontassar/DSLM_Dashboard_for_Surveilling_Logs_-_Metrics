@@ -1,68 +1,17 @@
-target: all
-
 server:
   http_listen_port: 3200
-  grpc_listen_port: 9095
-
-auth_enabled: false
 
 distributor:
   receivers:
     otlp:
       protocols:
-        grpc:
-          endpoint: 0.0.0.0:4317
         http:
           endpoint: 0.0.0.0:4318
-
-ingester:
-  trace_idle_period: 10s
-  max_block_bytes: 1000000
-  max_block_duration: 5m
-  lifecycler:
-    ring:
-      kvstore:
-        store: memberlist
-      replication_factor: 1
-    final_sleep: 0s
-
-compactor:
-  compaction:
-    compacted_block_retention: 1h
-
-querier:
-  frontend_worker:
-    frontend_address: 127.0.0.1:9095
-
-query_frontend:
-  search:
-    duration_slo: 5s
-    throughput_bytes_slo: 1.073741824e+09
-  trace_by_id:
-    duration_slo: 5s
-
-memberlist:
-  bind_port: 7946
-  join_members: []
-  abort_if_cluster_join_fails: false
 
 storage:
   trace:
     backend: local
     local:
-      path: /tmp/tempo/traces
-    block:
-      bloom_filter_false_positive: 0.05
+      path: /var/tempo/traces
     wal:
-      path: /tmp/tempo/wal
-
-metrics_generator:
-  registry:
-    external_labels:
-      source: tempo
-      cluster: docker-compose
-  storage:
-    path: /tmp/tempo/generator/wal
-    remote_write:
-      - url: http://prometheus:9090/api/v1/write
-        send_exemplars: true
+      path: /var/tempo/wal

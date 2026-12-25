@@ -2,7 +2,8 @@ const express = require('express');
 const winston = require('winston');
 const LokiTransport = require('winston-loki');
 const promClient = require('prom-client');
-const { trace, SpanStatusCode } = require('@opentelemetry/api');
+const { context, trace, SpanKind, SpanStatusCode } = require('@opentelemetry/api');
+const { Resource } = require('@opentelemetry/resources');
 const { NodeTracerProvider } = require('@opentelemetry/sdk-trace-node');
 const { SimpleSpanProcessor } = require('@opentelemetry/sdk-trace-base');
 const { OTLPTraceExporter } = require('@opentelemetry/exporter-trace-otlp-http');
@@ -10,7 +11,9 @@ const { OTLPTraceExporter } = require('@opentelemetry/exporter-trace-otlp-http')
 // -------------------- OpenTelemetry Setup -------------------- //
 
 // Tracing
-const tracerProvider = new NodeTracerProvider();
+const tracerProvider = new NodeTracerProvider({
+  resource: new Resource({ 'service.name': 'dslm-sample-app' })
+});
 const traceExporter = new OTLPTraceExporter({
   url: 'http://tempo:4318/v1/traces'
 });
@@ -22,9 +25,17 @@ const tracer = trace.getTracer('dslm-sample-app', '1.0.0');
 
 // -------------------- Logging (Winston + Loki) -------------------- //
 
+// Every log line carries the id of the request it belongs to
+const withTrace = winston.format((info) => {
+  const span = trace.getActiveSpan();
+  if (span) info.trace_id = span.spanContext().traceId;
+  return info;
+});
+
 const logger = winston.createLogger({
   level: 'info',
   format: winston.format.combine(
+    withTrace(),
     winston.format.timestamp(),
     winston.format.errors({ stack: true }),
     winston.format.json()
@@ -58,7 +69,7 @@ const requestDuration = new promClient.Histogram({
   name: 'http_request_duration_seconds',
   help: 'Duration of HTTP requests in seconds',
   labelNames: ['method', 'route'],
-  buckets: [0.1, 0.5, 1, 2, 5],
+  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5],
   registers: [register]
 });
 
@@ -73,39 +84,63 @@ const activeConnections = new promClient.Gauge({
 const app = express();
 const PORT = process.env.PORT || 3001;
 
-// Request tracking middleware
+// These three come before the tracking: machines call them, not people
+app.get('/metrics', async (req, res) => {
+  try {
+    const metrics = await register.metrics();
+    res.set('Content-Type', register.contentType);
+    res.end(metrics);
+  } catch (ex) {
+    res.status(500).end(ex.message);
+  }
+});
+
+app.get('/api/health', (req, res) => res.json({ status: 'healthy', timestamp: new Date().toISOString() }));
+
+// Alertmanager calls this when an alert starts or ends
+app.post('/alerts', express.json(), (req, res) => {
+  for (const { status, labels, annotations } of req.body?.alerts ?? []) {
+    logger.warn(`Alert ${status}: ${labels?.alertname}`, { summary: annotations?.summary });
+  }
+  res.sendStatus(204);
+});
+
+// One span, one log line and two metrics for each request
 app.use((req, res, next) => {
   const start = Date.now();
   activeConnections.inc();
 
-  res.on('finish', () => {
-    const duration = (Date.now() - start) / 1000;
-    httpRequestsTotal.inc({ method: req.method, route: req.route?.path || req.path, status_code: res.statusCode });
-    requestDuration.observe({ method: req.method, route: req.route?.path || req.path }, duration);
-    activeConnections.dec();
+  tracer.startActiveSpan(req.method, { kind: SpanKind.SERVER }, (span) => {
+    res.on('close', () => {
+      const duration = (Date.now() - start) / 1000;
+      const route = req.route?.path || 'unknown'; // Not the path: anyone could create endless metrics
+      httpRequestsTotal.inc({ method: req.method, route, status_code: res.statusCode });
+      requestDuration.observe({ method: req.method, route }, duration);
+      activeConnections.dec();
 
-    logger.info('HTTP Request', {
-      method: req.method,
-      path: req.path,
-      status: res.statusCode,
-      duration: duration,
-      userAgent: req.get('User-Agent'),
-      ip: req.ip
+      span.updateName(`${req.method} ${route}`);
+      span.setAttributes({ 'http.request.method': req.method, 'http.route': route, 'http.response.status_code': res.statusCode });
+      if (res.statusCode >= 500) span.setStatus({ code: SpanStatusCode.ERROR });
+      span.end();
+
+      logger.info('HTTP Request', {
+        method: req.method,
+        path: req.path,
+        status: res.statusCode,
+        duration,
+        trace_id: span.spanContext().traceId
+      });
     });
+    next();
   });
-
-  next();
 });
-
-app.use(express.json());
 
 // Routes
 app.get('/', (req, res) => {
   const span = tracer.startSpan('handle_homepage');
-  span.setAttribute('user.id', 'anonymous');
   span.setAttribute('page.type', 'homepage');
 
-  logger.info('Homepage accessed', { userId: 'anonymous', timestamp: new Date().toISOString() });
+  logger.info('Homepage accessed', {});
 
   setTimeout(() => {
     span.setStatus({ code: SpanStatusCode.OK });
@@ -118,26 +153,12 @@ app.get('/', (req, res) => {
   }, Math.random() * 100);
 });
 
-app.get('/api/health', (req, res) => {
-  const span = tracer.startSpan('health_check');
-  span.setAttribute('health.status', 'ok');
-
-  logger.info('Health check performed', {
-    status: 'healthy',
-    uptime: process.uptime(),
-    memory: process.memoryUsage()
-  });
-
-  span.end();
-  res.json({ status: 'healthy', timestamp: new Date().toISOString() });
-});
-
 app.get('/api/work', (req, res) => {
   const span = tracer.startSpan('do_work');
   span.setAttribute('work.type', 'computation');
   span.setAttribute('work.complexity', 'medium');
 
-  const workSpan = tracer.startSpan('computation', { parent: span });
+  const workSpan = tracer.startSpan('computation', {}, trace.setSpan(context.active(), span));
   workSpan.setAttribute('operation', 'fibonacci');
 
   const result = fibonacci(25);
@@ -169,7 +190,6 @@ app.get('/api/error', (req, res) => {
   logger.error('Simulated error occurred', {
     error: error.message,
     stack: error.stack,
-    userId: 'test-user',
     endpoint: '/api/error'
   });
 
@@ -184,55 +204,16 @@ app.get('/api/error', (req, res) => {
   });
 });
 
-// Metrics endpoint
-app.get('/metrics', async (req, res) => {
-  try {
-    const metrics = await register.metrics();
-    res.set('Content-Type', register.contentType);
-    res.end(metrics);
-  } catch (ex) {
-    res.status(500).end(ex);
-  }
-});
-
 // Fibonacci function
 function fibonacci(n) {
   if (n <= 1) return n;
   return fibonacci(n - 1) + fibonacci(n - 2);
 }
 
-// Periodic activity
-function generatePeriodicActivity() {
-  const activities = [
-    () => {
-      const span = tracer.startSpan('periodic_health_check');
-      logger.info('Periodic health check', { status: 'ok' });
-      span.end();
-    },
-    () => {
-      const span = tracer.startSpan('periodic_metric_collection');
-      logger.warn('High memory usage detected', { usage: Math.random() * 100 });
-      span.end();
-    },
-    () => {
-      const span = tracer.startSpan('periodic_cleanup');
-      logger.info('Cleanup completed', { itemsProcessed: Math.floor(Math.random() * 100) });
-      span.end();
-    }
-  ];
-  activities[Math.floor(Math.random() * activities.length)]();
+// Send the last spans before stopping
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.on(signal, () => tracerProvider.shutdown().finally(() => process.exit(0)));
 }
-setInterval(generatePeriodicActivity, 30000);
-
-// Graceful shutdown
-process.on('SIGTERM', () => {
-  logger.info('Received SIGTERM, shutting down gracefully');
-  tracerProvider.shutdown();
-});
-process.on('SIGINT', () => {
-  logger.info('Received SIGINT, shutting down gracefully');
-  tracerProvider.shutdown();
-});
 
 // Start server
 app.listen(PORT, () => {
